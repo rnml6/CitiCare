@@ -4,7 +4,7 @@
 import { useDataRefresh } from '../../utils/useDataRefresh'
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
-import { Search, Plus, Users, Heart, User, AlertTriangle, Pencil, Trash2 } from 'lucide-react'
+import { Search, Plus, Users, Heart, User, AlertTriangle, Pencil } from 'lucide-react'
 import { residentApi } from '../../api/residentApi'
 import { dashboardApi } from '../../api/dashboardApi'
 import { purokApi } from '../../api/purokApi'
@@ -18,6 +18,7 @@ import Pagination from '../../components/Pagination'
 import StatCard from '../../components/StatCard'
 import PriorityResidentsSidebar from '../../components/PriorityResidentsSidebar'
 import ResidentDetail from '../../components/LazyResidentDetail'
+import ResidentImport from '../../components/ResidentImport'
 import { SkeletonMyResidentsPage } from '../../components/Skeleton'
 import { getRiskColor, formatAge, formatAgeLong, sortResidentsAlphabetically } from '../../utils/helpers'
 import { dialog } from '../../context/DialogContext'
@@ -384,24 +385,6 @@ const MyResidents = () => {
     }
   }
 
-  const handleDeleteResident = async (id) => {
-    const confirmed = await dialog.confirm({
-      title: 'Delete resident?',
-      message: 'This resident record will be permanently deleted. This cannot be undone.',
-      confirmText: 'Delete resident',
-      destructive: true,
-    })
-    if (!confirmed) return
-    try {
-      await residentApi.delete(id)
-      setRecentlyAddedIds(prev => prev.filter(recentId => String(recentId) !== String(id)))
-      fetchMine()
-      dialog.toast('Resident deleted.', 'success')
-    } catch (err) {
-      dialog.error(err.response?.data?.message || 'Failed to delete resident', 'Unable to delete resident')
-    }
-  }
-
   if (loading) {
     return <SkeletonMyResidentsPage count={6} />
   }
@@ -450,9 +433,12 @@ const MyResidents = () => {
           <h1 className='text-2xl font-bold text-white'>{isFocusTab ? focusTitle : (purok?.name || 'Residents')}</h1>
           <p className='text-sm text-white/75'>{headerCount} resident{headerCount !== 1 ? 's' : ''}{hasActiveFilters && ' (filtered)'}</p>
         </div>
-        <GlassButton size='lg' className='ml-auto' icon={Plus} aria-label='Add Resident' onClick={() => setShowAdd(true)}>
-          <span className='hidden sm:inline'>Add Resident</span>
-        </GlassButton>
+        <div className='ml-auto flex flex-wrap gap-2'>
+          <ResidentImport worker onImported={() => { setTab('purok'); fetchMine(true) }} />
+          <GlassButton size='lg' icon={Plus} aria-label='Add Resident' onClick={() => setShowAdd(true)}>
+            <span className='hidden sm:inline'>Add Resident</span>
+          </GlassButton>
+        </div>
       </div>
 
       <div className='relative min-w-0'>
@@ -641,7 +627,6 @@ const MyResidents = () => {
                         <span className={`badge ${getRiskColor(r.riskLevel)}`}>{r.riskLevel}</span>
                         <div className='ml-auto flex items-center gap-1 sm:ml-0' onClick={e => e.stopPropagation()}>
                           <button onClick={() => openEditResident(r)} className='p-1.5 rounded-lg hover:bg-white/10 text-white/75 hover:text-blue-400' title='Edit'><Pencil className='w-4 h-4' /></button>
-                          <button onClick={() => handleDeleteResident(r.id)} className='p-1.5 rounded-lg hover:bg-white/10 text-white/75 hover:text-red-400' title='Delete'><Trash2 className='w-4 h-4' /></button>
                         </div>
                       </div>
                     </div>
@@ -805,7 +790,6 @@ const MyResidents = () => {
             residentId={detailId}
             embedded
             onClose={closeDetail}
-            onDeleted={() => { fetchMine(); closeDetail() }}
           />
         )}
       </Modal>

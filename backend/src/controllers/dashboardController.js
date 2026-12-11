@@ -4,6 +4,7 @@ import { fetchAllRows, fetchRowsForIds } from '../utils/paginate.js';
 import { getResidentRiskSnapshot, toRiskResident } from '../utils/residentSnapshot.js';
 import { flipOverdueScheduled } from '../utils/overdueSchedules.js';
 import { calculateCompositeRiskScore, getRiskClassification } from '../utils/riskCalculator.js';
+import { getMedicalConditionName } from '../utils/medicalConditions.js';
 import {
   ANC_WINDOW_KEYS,
   ancBucketForWeeks,
@@ -320,16 +321,20 @@ export const getCommonDiseases = async (req, res) => {
     } else {
       conditions = await fetchAllRows(buildQuery);
     }
-    const diseaseCount = {};
-    const diseaseByPurok = {};
+    const diseaseCount = Object.create(null);
+    const diseaseByPurok = Object.create(null);
+    const seenByResident = new Map();
 
     (conditions || []).forEach(c => {
-      let name;
-      try { name = JSON.parse(c.condition_name).name || c.condition_name; }
-      catch { name = c.condition_name; }
+      const name = getMedicalConditionName(c.condition_name);
+      if (!name) return;
+      if (!seenByResident.has(c.resident_id)) seenByResident.set(c.resident_id, new Set());
+      const seen = seenByResident.get(c.resident_id);
+      if (seen.has(name)) return;
+      seen.add(name);
       diseaseCount[name] = (diseaseCount[name] || 0) + 1;
       const pName = c.residents?.puroks?.name || 'Unknown';
-      if (!diseaseByPurok[pName]) diseaseByPurok[pName] = {};
+      if (!diseaseByPurok[pName]) diseaseByPurok[pName] = Object.create(null);
       diseaseByPurok[pName][name] = (diseaseByPurok[pName][name] || 0) + 1;
     });
 
@@ -2129,19 +2134,14 @@ export const getAIRecommendation = async (req, res) => {
       const riskLevel = getRiskClassification(riskScore);
       const missedCount = missedByResident.get(resident.resident_id) || 0;
       const purok = resident.puroks?.name || 'Unknown';
-      const recordedConditions = (conditionsByResident.get(resident.resident_id) || []).map(condition => {
-        try { return JSON.parse(condition.condition_name)?.name || condition.condition_name; }
-        catch { return condition.condition_name; }
-      }).filter(Boolean);
-      const conditions = [...new Set(recordedConditions)];
-      // The worker dashboard's Common Conditions chart counts condition records
-      // from the assigned purok. Individual follow-up uses each resident's own records.
-      const countedConditions = worker
-        ? (purokResidentIds.has(resident.resident_id) ? recordedConditions : [])
-        : conditions;
+      const conditions = [...new Set((conditionsByResident.get(resident.resident_id) || [])
+        .map(condition => getMedicalConditionName(condition.condition_name)).filter(Boolean))];
+      // Match Common Conditions: one count per resident and condition, scoped
+      // to the worker's assigned purok. Individual follow-up uses the wider caseload.
+      const countedConditions = !worker || purokResidentIds.has(resident.resident_id) ? conditions : [];
       for (const name of countedConditions) diseaseStats.set(name, (diseaseStats.get(name) || 0) + 1);
       if (periodContacts.has(resident.resident_id)) {
-        for (const name of new Set(countedConditions)) {
+        for (const name of countedConditions) {
           periodDiseaseStats.set(name, (periodDiseaseStats.get(name) || 0) + 1);
         }
         if (worker) {
@@ -2877,10 +2877,10 @@ export const getBhwInterventions = async (req, res) => {
         .select('resident_id, condition_name')
         .in('resident_id', ids);
       for (const c of (conds || [])) {
-        let name = c.condition_name;
-        try { name = JSON.parse(c.condition_name).name || c.condition_name; } catch { /* plain string */ }
+        const name = getMedicalConditionName(c.condition_name);
+        if (!name) continue;
         if (!condByResident[c.resident_id]) condByResident[c.resident_id] = [];
-        condByResident[c.resident_id].push(name);
+        if (!condByResident[c.resident_id].includes(name)) condByResident[c.resident_id].push(name);
       }
     }
     const elevated = (residents || [])

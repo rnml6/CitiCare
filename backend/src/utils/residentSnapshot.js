@@ -4,7 +4,7 @@ import { fetchAllRows, fetchRowsForIds } from './paginate.js';
 const COLUMNS = 'resident_id, name, age, date_of_birth, focus_groups, purok_id, risk_score, risk_level, puroks:purok_id (name)';
 
 export const getResidentRiskSnapshot = ({ worker, residentIds, purokId }) => {
-  const buildQuery = () => supabase.from('residents').select(COLUMNS).order('resident_id');
+  const buildQuery = () => supabase.from('residents').select(COLUMNS).is('archived_at', null).order('resident_id');
   if (!worker) return fetchAllRows(buildQuery);
   if (residentIds?.length) {
     return fetchRowsForIds(residentIds, batch => buildQuery().in('resident_id', batch));

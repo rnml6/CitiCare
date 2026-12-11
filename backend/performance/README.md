@@ -46,6 +46,9 @@ node performance/run-performance-tests.mjs --cleanup-stale
 Authentication uses `PERF_TOKEN` when set, otherwise a temporary admin token is
 signed with `JWT_SECRET` from `backend/.env`.
 
+Run against a test database: cleanup archives synthetic residents instead of
+permanently deleting them.
+
 ## Output
 
 - `output/performance-test-results.md` — fill-in-ready table for Chapter 4

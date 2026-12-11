@@ -32,6 +32,7 @@ import { useAuth } from '../context/AuthContext'
 import StatCard from '../components/StatCard'
 import GlassCard from '../components/GlassCard'
 import GlassButton from '../components/GlassButton'
+import ResidentImport from '../components/ResidentImport'
 import Modal from '../components/Modal'
 import { dialog } from '../context/DialogContext'
 import { SkeletonDashboard, SkeletonActivityRows, SkeletonActivityCards, SkeletonAIRecommendation } from '../components/Skeleton'
@@ -578,11 +579,14 @@ const Dashboard = () => {
             })}
           </p>
         </div>
-        {(isAdminLike || !isBHWWorker || user?.bhw?.assignedFocusGroup) && (
-        <GlassButton size='lg' className='ml-auto' icon={Download} title='Export Report' onClick={() => setShowExportModal(true)}>
-          <span className='hidden sm:inline'>Export Report</span>
-        </GlassButton>
-        )}
+        <div className='ml-auto flex items-center gap-2'>
+          {isAdminLike && <ResidentImport onImported={() => fetchDashboardData(true)} />}
+          {(isAdminLike || !isBHWWorker || user?.bhw?.assignedFocusGroup) && (
+            <GlassButton size='lg' icon={Download} title='Export Report' onClick={() => setShowExportModal(true)}>
+              <span className='hidden sm:inline'>Export Report</span>
+            </GlassButton>
+          )}
+        </div>
       </div>
 
       <Modal
@@ -1579,7 +1583,7 @@ const Dashboard = () => {
                         {d.name}
                       </span>
                       <span className='text-xs text-white/75 font-medium shrink-0'>
-                        {d.count} {d.count === 1 ? 'case' : 'cases'}
+                        {d.count} {d.count === 1 ? 'resident' : 'residents'}
                       </span>
                     </div>
                     <div className='h-2 bg-white/5 border border-white/10 rounded-full overflow-hidden'>

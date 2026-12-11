@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { supabase } from '../config/supabase.js';
 import { calculateCompositeRiskScore } from '../utils/riskCalculator.js';
 import { recalculateAndPersistRisk } from '../utils/recalculateRisk.js';
@@ -17,8 +18,13 @@ import {
   trimText,
   validateMedicalHistoryPayload,
   validateResidentPayload,
+  GENDERS,
+  CIVIL_STATUSES,
+  FOCUS_GROUPS,
 } from '../utils/validators.js';
 import { fetchAllRows } from '../utils/paginate.js';
+import { isAdminLike } from '../middleware/auth.js';
+import { serializeMedicalCondition, standardizeMedicalConditions } from '../utils/medicalConditions.js';
 
 // --- Infant parent names + PWD disability columns (see
 // add_resident_family_pwd_columns.sql). All access is tolerant: when the
@@ -118,7 +124,7 @@ const getFullResidentData = async (residentId) => {
   ] = await Promise.all([
     supabase
       .from('residents')
-      .select(`resident_id, name, age, gender, date_of_birth, civil_status, contact_number, contact_person, contact_person_number, contact_person_address, last_checkup, focus_groups, is_pwd, vaccinations, created_at, purok_id, risk_score, risk_level, puroks:purok_id (purok_id, name)`)
+      .select(`resident_id, name, age, gender, date_of_birth, civil_status, contact_number, contact_person, contact_person_number, contact_person_address, last_checkup, focus_groups, is_pwd, vaccinations, created_at, archived_at, purok_id, risk_score, risk_level, puroks:purok_id (purok_id, name)`)
       .eq('resident_id', residentId).single(),
     fetchResidentExtras(residentId),
     supabase.from('resident_vital_signs').select('*').eq('resident_id', residentId).maybeSingle(),
@@ -146,9 +152,9 @@ const getFullResidentData = async (residentId) => {
     lastCheckup: resident.last_checkup, focusGroups: resident.focus_groups || [], isPwd: resident.is_pwd || false,
     motherName: extras.mother_name || null, fatherName: extras.father_name || null,
     disabilityType: extras.disability_type || null,
-    vaccinations: resident.vaccinations || [], createdAt: resident.created_at,
+    vaccinations: resident.vaccinations || [], createdAt: resident.created_at, archivedAt: resident.archived_at ?? null,
     vitalSigns: vitals ? { bloodPressure: vitals.blood_pressure, heartRate: vitals.heart_rate, temperature: vitals.temperature, weight: vitals.weight, height: vitals.height, bloodSugar: vitals.blood_sugar, bmi: vitals.bmi } : null,
-    chronicConditions: conditions?.map(c => c.condition_name) || [],
+    chronicConditions: standardizeMedicalConditions(conditions?.map(c => c.condition_name)),
     currentMedications: medications || [],
     allergies: { drugs: allergies?.filter(a => a.allergy_type === 'drug').map(a => a.allergen) || [], food: allergies?.filter(a => a.allergy_type === 'food').map(a => a.allergen) || [], environmental: allergies?.filter(a => a.allergy_type === 'environmental').map(a => a.allergen) || [] },
     medicalHistory: medicalHistory?.map(h => {
@@ -157,7 +163,7 @@ const getFullResidentData = async (residentId) => {
         id: h.history_id, date: h.date, type: h.type, location: h.location, facility: h.facility,
         diagnosis: h.diagnosis, treatment: h.treatment, notes: h.notes, createdAt: h.created_at,
         administeredBy: h.administered_by,
-        chronicConditions: h.chronic_conditions || [],
+        chronicConditions: standardizeMedicalConditions(h.chronic_conditions),
         currentMedications: h.current_medications || [],
         allergies: h.allergies || { drugs: [], food: [], environmental: [] },
         // Structured prenatal fields when present; falls back to parsing
@@ -178,7 +184,7 @@ const getFullResidentData = async (residentId) => {
 // Batch-fetch: reads cached risk_score/risk_level from residents table.
 // Paged (PostgREST caps responses at 1000 rows) and batched by id so both
 // the Residents list and the Add Schedule resident picker are complete.
-export const getAllResidents = async (req, res) => {
+const listResidents = async (req, res, archived) => {
   try {
     // One query instead of two: the infant/PWD extras columns are selected
     // together with the main row when the migration has been applied. The old
@@ -186,7 +192,7 @@ export const getAllResidents = async (req, res) => {
     // of 500 ids just to read mother_name / father_name / disability_type —
     // eight extra sequential Supabase round trips for a barangay this size.
     const extrasSupported = await checkResidentExtras();
-    const baseColumns = `resident_id, name, age, gender, date_of_birth, purok_id, focus_groups, is_pwd, puroks:purok_id (name), contact_number, contact_person, contact_person_number, last_checkup, risk_score, risk_level`;
+    const baseColumns = `resident_id, name, age, gender, date_of_birth, purok_id, focus_groups, is_pwd, puroks:purok_id (name), contact_number, contact_person, contact_person_number, last_checkup, risk_score, risk_level, archived_at`;
     const columns = extrasSupported
       ? `${baseColumns}, mother_name, father_name, disability_type`
       : baseColumns;
@@ -198,9 +204,10 @@ export const getAllResidents = async (req, res) => {
       let query = supabase
         .from('residents')
         .select(columns)
-        .order('created_at', { ascending: false })
+        .order(archived ? 'archived_at' : 'created_at', { ascending: false })
         // Stable tiebreaker so page boundaries never repeat/skip a resident.
         .order('resident_id', { ascending: true });
+      query = archived ? query.not('archived_at', 'is', null) : query.is('archived_at', null);
       if (req.user?.role === 'BHW Worker') query = query.in('resident_id', req.user.residentIds?.length ? req.user.residentIds : [0]);
       return query;
     };
@@ -218,6 +225,7 @@ export const getAllResidents = async (req, res) => {
       contactPerson: r.contact_person,
       contactPersonNumber: r.contact_person_number,
       lastCheckup: r.last_checkup,
+      archivedAt: r.archived_at ?? null,
       focusGroups: r.focus_groups || [],
       isPwd: r.is_pwd || false,
       motherName: r.mother_name || null,
@@ -236,10 +244,19 @@ export const getAllResidents = async (req, res) => {
     // risk-heal flow, so cached values stay fresh without slowing reads.
     res.json({ success: true, data: residentsWithRisk });
   } catch (error) { 
-    console.error('Error fetching residents:', error); 
+    console.error('Error fetching residents:', error);
+    if (isAdminLike(req.user?.role) && isMissingColumnError(error) && /\barchived_at\b/i.test(error.message || '')) {
+      return res.status(503).json({
+        success: false,
+        message: 'The resident archive migration has not been applied. Run add_resident_archive.sql in the Supabase SQL Editor, then retry.',
+      });
+    }
     res.status(500).json({ success: false, message: 'Failed to fetch residents' }); 
   }
 };
+
+export const getAllResidents = (req, res) => listResidents(req, res, false);
+export const getArchivedResidents = (req, res) => listResidents(req, res, true);
 
 // Resolve the requester's authoritative assignment (not the token copy,
 // which can go stale after an admin reassignment).
@@ -361,7 +378,7 @@ export const getMyResidents = async (req, res) => {
       : baseColumns;
 
     const fetchResidentRows = (purokFilter) => fetchAllRows(() => {
-      let query = supabase.from('residents').select(columns);
+      let query = supabase.from('residents').select(columns).is('archived_at', null);
       if (purokFilter != null) query = query.eq('purok_id', purokFilter);
       return query
         .order('name', { ascending: true })
@@ -425,7 +442,9 @@ export const getMyResidents = async (req, res) => {
 export const getResidentById = async (req, res) => {
   try {
     const resident = await getFullResidentData(req.params.id);
-    if (!resident) return res.status(404).json({ success: false, message: 'Resident not found' });
+    if (!resident || (resident.archivedAt && !isAdminLike(req.user?.role))) {
+      return res.status(404).json({ success: false, message: 'Resident not found' });
+    }
     if (req.user?.role === 'BHW Worker') {
       const assignment = await getRequesterAssignment(req);
       if (!(await workerMayAccessResident(req, resident.id))) {
@@ -435,6 +454,103 @@ export const getResidentById = async (req, res) => {
     res.json({ success: true, data: resident });
   }
   catch (error) { console.error('Error fetching resident:', error); res.status(500).json({ success: false, message: 'Failed to fetch resident' }); }
+};
+
+const canonicalImportValue = (value, options) => options.find(option => option.toLowerCase() === value.toLowerCase()) || value;
+
+const processResidentImport = async (req, res, validateOnly) => {
+  const worker = req.user?.role === 'BHW Worker';
+  if (!worker && !isAdminLike(req.user?.role)) return res.status(403).json({ success: false, message: 'Health personnel access required' });
+  const rows = req.body?.rows;
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500) {
+    return sendValidationError(res, { rows: 'Provide between 1 and 500 resident rows per request.' });
+  }
+
+  try {
+    let assignedPurokId = null;
+    if (worker) {
+      const { data, error } = await supabase.from('bhws').select('assigned_purok_id').eq('user_id', req.user.userId).maybeSingle();
+      if (error) throw error;
+      assignedPurokId = data?.assigned_purok_id ?? null;
+      if (assignedPurokId == null) return res.status(403).json({ success: false, message: 'No purok assigned to your account. Please contact the administrator.' });
+    }
+
+    const puroks = await fetchAllRows(() => supabase.from('puroks').select('purok_id, name').order('purok_id'));
+    const purokByName = new Map(puroks.map(p => [trimText(p.name).toLowerCase(), p.purok_id]));
+    const fields = ['name', 'dateOfBirth', 'gender', 'purok', 'civilStatus', 'contactNumber', 'contactPerson', 'contactPersonNumber', 'contactPersonAddress', 'lastCheckup', 'focusGroups', 'motherName', 'fatherName', 'disabilityType'];
+    const rowErrors = [];
+    const inserts = [];
+    const seen = new Map();
+    const supportsExtras = await checkResidentExtras();
+    const today = new Date();
+
+    for (const [index, row] of rows.entries()) {
+      const rowNumber = Number.isSafeInteger(row?.rowNumber) && row.rowNumber >= 2 ? row.rowNumber : index + 2;
+      if (!row || typeof row !== 'object' || Array.isArray(row) || Object.keys(row).some(key => key !== 'rowNumber' && !fields.includes(key)) || fields.some(key => row[key] != null && typeof row[key] !== 'string')) {
+        rowErrors.push({ row: rowNumber, errors: { row: 'Use only supported resident fields with text values.' } });
+        continue;
+      }
+      const input = Object.fromEntries(fields.map(key => [key, trimText(row[key])]));
+      input.gender = canonicalImportValue(input.gender, GENDERS);
+      input.civilStatus = canonicalImportValue(input.civilStatus, CIVIL_STATUSES);
+      input.focusGroups = input.focusGroups.split(',').map(trimText).filter(Boolean).map(value => canonicalImportValue(value, FOCUS_GROUPS));
+      const errors = validateResidentPayload(input);
+      for (const key of ['dateOfBirth', 'lastCheckup']) {
+        if (input[key] && !/^\d{4}-\d{2}-\d{2}$/.test(input[key])) errors[key] = 'Use YYYY-MM-DD or an Excel date cell.';
+      }
+      const purokId = input.purok ? purokByName.get(input.purok.toLowerCase()) : assignedPurokId;
+      if (input.purok && purokId == null) errors.purok = 'Enter an existing purok name.';
+      else if (worker && String(purokId) !== String(assignedPurokId)) errors.purok = 'Use your assigned purok or leave this cell blank.';
+      if (!supportsExtras && ['motherName', 'fatherName', 'disabilityType'].some(key => input[key])) {
+        errors.profile = 'Parent names and disability details require the resident family/PWD database migration.';
+      }
+
+      const [year, month, day] = input.dateOfBirth.split('-').map(Number);
+      const beforeBirthday = today.getMonth() + 1 < month || (today.getMonth() + 1 === month && today.getDate() < day);
+      const age = today.getFullYear() - year - Number(beforeBirthday);
+      if (!errors.dateOfBirth && age > 150) errors.dateOfBirth = 'Age must be 150 or less.';
+      const key = JSON.stringify([input.name.toLowerCase().replace(/\s+/g, ' '), input.dateOfBirth, input.gender, purokId ?? null]);
+      if (seen.has(key)) errors.duplicate = `This profile duplicates row ${seen.get(key)} in this file.`;
+      if (Object.keys(errors).length) {
+        rowErrors.push({ row: rowNumber, errors });
+        continue;
+      }
+      seen.set(key, rowNumber);
+      const risk = calculateCompositeRiskScore({ age, dateOfBirth: input.dateOfBirth });
+      inserts.push({
+        name: input.name, age, gender: input.gender, date_of_birth: input.dateOfBirth,
+        civil_status: input.civilStatus || 'Single', purok_id: purokId ?? null,
+        contact_number: cleanNullableText(input.contactNumber), contact_person: cleanNullableText(input.contactPerson),
+        contact_person_number: cleanNullableText(input.contactPersonNumber), contact_person_address: cleanNullableText(input.contactPersonAddress),
+        last_checkup: input.lastCheckup || null, focus_groups: input.focusGroups, is_pwd: input.focusGroups.includes('pwd'),
+        vaccinations: [], risk_score: risk.score, risk_level: risk.classification,
+        ...(supportsExtras ? { mother_name: input.motherName || null, father_name: input.fatherName || null, disability_type: input.disabilityType || null } : {}),
+      });
+    }
+
+    if (rowErrors.length) return res.status(400).json({ success: false, message: 'Correct the spreadsheet rows and try again.', rowErrors });
+    if (validateOnly) {
+      const identities = [...seen].map(([key, row]) => ({ row, key: createHash('sha256').update(key).digest('hex') }));
+      return res.json({ success: true, data: { identities } });
+    }
+    // One PostgREST insert statement: a database error rolls the entire batch back.
+    const { error } = await supabase.from('residents').insert(inserts);
+    if (error) throw error;
+    res.status(201).json({ success: true, data: { importedCount: inserts.length } });
+  } catch (error) {
+    console.error('Resident import failed:', error?.code || error?.name || 'Unknown error');
+    res.status(500).json({ success: false, message: 'Unable to confirm the import. Check the resident list before retrying.' });
+  }
+};
+
+export const validateResidentImport = (req, res) => processResidentImport(req, res, true);
+
+export const importResidents = (req, res) => {
+  const { validateOnly } = req.body || {};
+  if (validateOnly !== undefined && typeof validateOnly !== 'boolean') {
+    return sendValidationError(res, { validateOnly: 'Validation mode must be true or false.' });
+  }
+  return processResidentImport(req, res, validateOnly === true);
 };
 
 export const createResident = async (req, res) => {
@@ -497,12 +613,12 @@ export const createResident = async (req, res) => {
     // previous one, stacking several remote round trips onto every save.
     const childWrites = [];
     if (vitalSigns && Object.values(vitalSigns).some(v => v)) childWrites.push(supabase.from('resident_vital_signs').insert({ resident_id: residentId, blood_pressure: vitalSigns.bloodPressure || null, heart_rate: vitalSigns.heartRate || null, temperature: vitalSigns.temperature || null, weight: vitalSigns.weight || null, height: vitalSigns.height || null, blood_sugar: vitalSigns.bloodSugar || null, bmi: vitalSigns.bmi || null }));
-    if (chronicConditions?.length > 0) childWrites.push(supabase.from('resident_chronic_conditions').insert(chronicConditions.map(c => ({ resident_id: residentId, condition_name: typeof c === 'string' ? c : JSON.stringify(c) }))));
+    if (chronicConditions?.length > 0) childWrites.push(supabase.from('resident_chronic_conditions').insert(chronicConditions.map(c => ({ resident_id: residentId, condition_name: serializeMedicalCondition(c) }))));
     if (currentMedications?.length > 0) childWrites.push(supabase.from('resident_medications').insert(currentMedications.map(m => ({ resident_id: residentId, name: m.name || m, dosage: m.dosage || null, frequency: m.frequency || null }))));
     if (allergies) { const inserts = []; if (allergies.drugs) allergies.drugs.forEach(a => inserts.push({ resident_id: residentId, allergy_type: 'drug', allergen: a })); if (allergies.food) allergies.food.forEach(a => inserts.push({ resident_id: residentId, allergy_type: 'food', allergen: a })); if (allergies.environmental) allergies.environmental.forEach(a => inserts.push({ resident_id: residentId, allergy_type: 'environmental', allergen: a })); if (inserts.length > 0) childWrites.push(supabase.from('resident_allergies').insert(inserts)); }
     if (medicalHistory?.length > 0) {
       childWrites.push(Promise.all(medicalHistory.map(async (r) => {
-        const { data: h } = await supabase.from('medical_histories').insert({ resident_id: residentId, date: r.date || new Date().toISOString().split('T')[0], type: r.type || 'Checkup', location: r.location || 'Barangay', facility: r.facility || 'Barangay Health Center', diagnosis: r.diagnosis || '', treatment: r.treatment || '', notes: r.notes || '', administered_by: r.administeredBy || null, chronic_conditions: r.chronicConditions || [], current_medications: r.currentMedications || [], allergies: r.allergies || { drugs: [], food: [], environmental: [] } }).select().single();
+        const { data: h } = await supabase.from('medical_histories').insert({ resident_id: residentId, date: r.date || new Date().toISOString().split('T')[0], type: r.type || 'Checkup', location: r.location || 'Barangay', facility: r.facility || 'Barangay Health Center', diagnosis: r.diagnosis || '', treatment: r.treatment || '', notes: r.notes || '', administered_by: r.administeredBy || null, chronic_conditions: standardizeMedicalConditions(r.chronicConditions), current_medications: r.currentMedications || [], allergies: r.allergies || { drugs: [], food: [], environmental: [] } }).select().single();
         if (h && r.vitalSigns && Object.values(r.vitalSigns).some(v => v)) await supabase.from('medical_history_vitals').insert({ history_id: h.history_id, blood_pressure: r.vitalSigns.bloodPressure || null, heart_rate: r.vitalSigns.heartRate || null, temperature: r.vitalSigns.temperature || null, weight: r.vitalSigns.weight || null, height: r.vitalSigns.height || null, blood_sugar: r.vitalSigns.bloodSugar || null, bmi: r.vitalSigns.bmi || null });
       })));
     }
@@ -525,7 +641,7 @@ export const updateResident = async (req, res) => {
     // Include the risk-relevant columns so riskDirty can compare real values
     // instead of always treating undefined as a change (which forced a full
     // risk recalculation on every contact-only edit).
-    const { data: existing, error: existingError } = await supabase.from('residents').select('resident_id, purok_id, age, date_of_birth, focus_groups, is_pwd, vaccinations').eq('resident_id', id).maybeSingle();
+    const { data: existing, error: existingError } = await supabase.from('residents').select('resident_id, purok_id, age, date_of_birth, focus_groups, is_pwd, vaccinations, archived_at').eq('resident_id', id).maybeSingle();
     if (existingError) throw existingError;
     if (!existing) return res.status(404).json({ success: false, message: 'Resident not found' });
     if (req.user?.role === 'BHW Worker') {
@@ -534,6 +650,7 @@ export const updateResident = async (req, res) => {
         return res.status(403).json({ success: false, message: 'You can only update residents in your handled purok or focus group' });
       }
     }
+    if (existing.archived_at) return res.status(409).json({ success: false, message: 'Restore this resident before editing their profile' });
     const updateData = {};
     if (name !== undefined) updateData.name = trimText(name); if (age !== undefined) updateData.age = Number(age); if (gender !== undefined) updateData.gender = gender;
     if (dateOfBirth !== undefined) updateData.date_of_birth = dateOfBirth || null; if (civilStatus !== undefined) updateData.civil_status = civilStatus;
@@ -585,7 +702,7 @@ export const updateResident = async (req, res) => {
       })());
     }
     if (vitalSigns) writes.push((async () => { const vd = { blood_pressure: vitalSigns.bloodPressure || null, heart_rate: vitalSigns.heartRate || null, temperature: vitalSigns.temperature || null, weight: vitalSigns.weight || null, height: vitalSigns.height || null, blood_sugar: vitalSigns.bloodSugar || null, bmi: vitalSigns.bmi || null }; const { data: ev, error: evError } = await supabase.from('resident_vital_signs').select('resident_id').eq('resident_id', id).maybeSingle(); if (evError) throw evError; if (ev) { const { error: upError } = await supabase.from('resident_vital_signs').update(vd).eq('resident_id', id); if (upError) throw upError; } else if (Object.values(vd).some(v => v !== null)) { const { error: insError } = await supabase.from('resident_vital_signs').insert({ resident_id: id, ...vd }); if (insError) throw insError; } })());
-    if (chronicConditions !== undefined) writes.push((async () => { const { error: delError } = await supabase.from('resident_chronic_conditions').delete().eq('resident_id', id); if (delError) throw delError; if (chronicConditions.length > 0) { const { error: insError } = await supabase.from('resident_chronic_conditions').insert(chronicConditions.map(c => ({ resident_id: id, condition_name: typeof c === 'string' ? c : JSON.stringify(c) }))); if (insError) throw insError; } })());
+    if (chronicConditions !== undefined) writes.push((async () => { const { error: delError } = await supabase.from('resident_chronic_conditions').delete().eq('resident_id', id); if (delError) throw delError; if (chronicConditions.length > 0) { const { error: insError } = await supabase.from('resident_chronic_conditions').insert(chronicConditions.map(c => ({ resident_id: id, condition_name: serializeMedicalCondition(c) }))); if (insError) throw insError; } })());
     if (currentMedications !== undefined) writes.push((async () => { const { error: delError } = await supabase.from('resident_medications').delete().eq('resident_id', id); if (delError) throw delError; if (currentMedications.length > 0) { const { error: insError } = await supabase.from('resident_medications').insert(currentMedications.map(m => ({ resident_id: id, name: m.name || m, dosage: m.dosage || null, frequency: m.frequency || null }))); if (insError) throw insError; } })());
     if (allergies) writes.push((async () => { const { error: delError } = await supabase.from('resident_allergies').delete().eq('resident_id', id); if (delError) throw delError; const inserts = []; if (allergies.drugs) allergies.drugs.forEach(a => inserts.push({ resident_id: id, allergy_type: 'drug', allergen: a })); if (allergies.food) allergies.food.forEach(a => inserts.push({ resident_id: id, allergy_type: 'food', allergen: a })); if (allergies.environmental) allergies.environmental.forEach(a => inserts.push({ resident_id: id, allergy_type: 'environmental', allergen: a })); if (inserts.length > 0) { const { error: insError } = await supabase.from('resident_allergies').insert(inserts); if (insError) throw insError; } })());
     await Promise.all(writes);
@@ -611,22 +728,25 @@ export const updateResident = async (req, res) => {
   } catch (error) { console.error('Error updating resident:', error); res.status(500).json({ success: false, message: 'Failed to update resident' }); }
 };
 
-export const deleteResident = async (req, res) => {
+const setArchiveStatus = async (req, res, archived) => {
+  const action = archived ? 'archive' : 'restore';
   try {
-    // Deleting master resident records stays admin-only. Workers correct
-    // data through updates and medical records instead.
-    if (req.user?.role === 'BHW Worker') {
-      return res.status(403).json({ success: false, message: 'Only the administrator can delete resident records. Please report corrections to the health center.' });
-    }
-    const { data: existing, error: existingError } = await supabase.from('residents').select('resident_id, purok_id').eq('resident_id', req.params.id).maybeSingle();
-    if (existingError) throw existingError;
-    if (!existing) return res.status(404).json({ success: false, message: 'Resident not found' });
-    const { error } = await supabase.from('residents').delete().eq('resident_id', req.params.id);
+    const query = supabase.from('residents')
+      .update({ archived_at: archived ? new Date().toISOString() : null })
+      .eq('resident_id', req.params.id);
+    const { data, error } = await (archived ? query.is('archived_at', null) : query.not('archived_at', 'is', null))
+      .select('resident_id').maybeSingle();
     if (error) throw error;
-    res.json({ success: true, message: 'Resident deleted successfully' });
+    if (!data) return res.status(404).json({ success: false, message: `${archived ? 'Active' : 'Archived'} resident not found` });
+    res.json({ success: true, message: archived ? 'Resident archived successfully' : 'Resident restored successfully' });
+  } catch (error) {
+    console.error(`Failed to ${action} resident:`, error);
+    res.status(500).json({ success: false, message: `Failed to ${action} resident` });
   }
-  catch (error) { console.error('Error deleting resident:', error); res.status(500).json({ success: false, message: 'Failed to delete resident' }); }
 };
+
+export const archiveResident = (req, res) => setArchiveStatus(req, res, true);
+export const restoreResident = (req, res) => setArchiveStatus(req, res, false);
 
 export const addMedicalHistory = async (req, res) => {
   try {
@@ -637,7 +757,7 @@ export const addMedicalHistory = async (req, res) => {
     const { id } = req.params;
     const { date, type, location, facility, diagnosis, treatment, notes, vitalSigns, administered_by, chronicConditions, currentMedications, allergies } = body;
     
-    const { data: resident, error: residentError } = await supabase.from('residents').select('resident_id, purok_id, last_checkup').eq('resident_id', id).maybeSingle();
+    const { data: resident, error: residentError } = await supabase.from('residents').select('resident_id, purok_id, last_checkup, archived_at').eq('resident_id', id).maybeSingle();
     if (residentError) throw residentError;
     if (!resident) return res.status(404).json({ success: false, message: 'Resident not found' });
     let workerName = null;
@@ -649,6 +769,7 @@ export const addMedicalHistory = async (req, res) => {
       }
       if (!req.body.administered_by) req.body.administered_by = workerName;
     }
+    if (resident.archived_at) return res.status(409).json({ success: false, message: 'Restore this resident before adding medical history' });
     // Structured prenatal payload (Prenatal Checkup form → prenatal report).
     // Always serialized into notes by the frontend too, so records stay
     // readable when the migration hasn't been run yet.
@@ -679,7 +800,7 @@ export const addMedicalHistory = async (req, res) => {
       // req.body is re-read (not the stale destructured var) so the BHW
       // auto-fill above is honored when the form leaves it blank.
       administered_by: req.body.administered_by || administered_by || workerName || null,
-      chronic_conditions: chronicConditions || [],
+      chronic_conditions: standardizeMedicalConditions(chronicConditions),
       current_medications: currentMedications || [],
       allergies: allergies || { drugs: [], food: [], environmental: [] },
     };

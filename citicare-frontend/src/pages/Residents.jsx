@@ -3,7 +3,7 @@ import { useDataRefresh } from '../utils/useDataRefresh'
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 import {
-  Search, Plus, Users as UsersIcon, Pencil, Trash2,
+  Search, Plus, Users as UsersIcon, Pencil, Archive, ArchiveRestore,
   ArrowLeft, Save, Loader2, AlertTriangle
 } from 'lucide-react'
 import { residentApi } from '../api/residentApi'
@@ -21,6 +21,7 @@ import { SkeletonResidentsPage } from '../components/Skeleton'
 import Pagination from '../components/Pagination'
 import ConfirmModal from '../components/ConfirmModal'
 import { dialog } from '../context/DialogContext'
+import { useAuth } from '../context/AuthContext'
 import { confirmCreate, confirmUpdate } from '../utils/crudConfirm'
 import { focusFirstError } from '../utils/focusInvalidField'
 import { getRiskColor, getRiskScoreColor, formatDate, focusGroupLabel, focusGroupsMatch, formatAgeLong, sortResidentsAlphabetically } from '../utils/helpers'
@@ -34,13 +35,19 @@ import {
 } from '../utils/validation'
 
 const Residents = () => {
+  const { isAdminLike } = useAuth()
   const [residents, setResidents] = useState([])
+  const [archivedResidents, setArchivedResidents] = useState([])
+  const [showArchive, setShowArchive] = useState(false)
+  const [archiveLoading, setArchiveLoading] = useState(false)
+  const [archiveError, setArchiveError] = useState('')
   const [recentlyAddedIds, setRecentlyAddedIds] = useState([])
   const [missedConsultations, setMissedConsultations] = useState([])
   const [puroks, setPuroks] = useState([])
   const [loading, setLoading] = useState(true)
+  const [residentLoadError, setResidentLoadError] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
-  const [deletingId, setDeletingId] = useState(null)
+  const [changingArchive, setChangingArchive] = useState(false)
   const [page, setPage] = useState(1)
   const perPage = 12
 
@@ -53,8 +60,7 @@ const Residents = () => {
   const [editingResident, setEditingResident] = useState(null)
   const [saving, setSaving] = useState(false)
   const [formErrors, setFormErrors] = useState({})
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
-  const [deleteTargetId, setDeleteTargetId] = useState(null)
+  const [archiveTarget, setArchiveTarget] = useState(null)
 
   const [formData, setFormData] = useState({
     name: '', dateOfBirth: '', age: '', gender: '', civilStatus: 'Single',
@@ -92,18 +98,37 @@ const Residents = () => {
     }
   }
 
-  const handleDetailDeleted = (deletedId) => {
-    setResidents(prev => prev.filter(r => r.id !== deletedId))
-    setRecentlyAddedIds(prev => prev.filter(id => String(id) !== String(deletedId)))
+  const removeFromActiveList = (archivedId) => {
+    setResidents(prev => prev.filter(r => String(r.id) !== String(archivedId)))
+    setRecentlyAddedIds(prev => prev.filter(id => String(id) !== String(archivedId)))
   }
 
   const navigate = useNavigate()
   const location = useLocation()
 
   const fetchResidents = useCallback(async (background = false) => {
-    try { if (!background) setLoading(true); const response = await residentApi.getAll(); if (response.data.success) setResidents(response.data.data) }
-    catch (error) { console.error('Error fetching residents:', error) }
-    finally { if (!background) setLoading(false) }
+    if (!background) setLoading(true)
+    try {
+      const { data } = await residentApi.getAll()
+      setResidents(data.data)
+      setResidentLoadError('')
+    } catch (error) {
+      setResidentLoadError(error.response?.data?.message || 'Unable to load residents. Please try again.')
+    } finally {
+      if (!background) setLoading(false)
+    }
+  }, [])
+  const fetchArchive = useCallback(async (background = false) => {
+    if (!background) setArchiveLoading(true)
+    try {
+      const response = await residentApi.getArchived()
+      setArchivedResidents(response.data.data)
+      setArchiveError('')
+    } catch (error) {
+      setArchiveError(error.response?.data?.message || 'Unable to load archived residents')
+    } finally {
+      if (!background) setArchiveLoading(false)
+    }
   }, [])
   const fetchPuroks = useCallback(async () => {
     try { const response = await purokApi.getAll(); if (response.data.success) setPuroks(response.data.data) }
@@ -115,7 +140,10 @@ const Residents = () => {
   }, [])
 
   useEffect(() => { fetchResidents(); fetchPuroks(); fetchMissedConsultations() }, [fetchResidents, fetchPuroks, fetchMissedConsultations])
-  useDataRefresh(() => Promise.all([fetchResidents(true), fetchPuroks(), fetchMissedConsultations()]), !loading)
+  const viewingArchive = isAdminLike && showArchive
+  useEffect(() => { if (viewingArchive) fetchArchive() }, [viewingArchive, fetchArchive])
+  useDataRefresh(() => viewingArchive ? fetchArchive(true) : Promise.all([fetchResidents(true), fetchPuroks(), fetchMissedConsultations()]), !loading)
+  const listError = viewingArchive ? archiveError : residentLoadError
 
   // Open detail modal when navigated here with viewResidentId (Dashboard/Purok flows) - modal only, no page
   useEffect(() => {
@@ -298,19 +326,30 @@ const Residents = () => {
     finally { setSaving(false) }
   }
 
-  const handleDelete = async (id, e) => {
-    e.stopPropagation()
-    setDeleteTargetId(id)
-    setShowDeleteConfirm(true)
+  const confirmArchiveChange = async () => {
+    if (!archiveTarget || changingArchive) return
+    const { id, archivedAt } = archiveTarget
+    const action = archivedAt ? 'restore' : 'archive'
+    try {
+      setChangingArchive(true)
+      await residentApi[action](id)
+      if (archivedAt) {
+        setArchivedResidents(prev => prev.filter(r => r.id !== id))
+        await fetchResidents(true)
+      } else {
+        removeFromActiveList(id)
+      }
+      dialog.toast(archivedAt ? 'Resident restored.' : 'Resident archived.', 'success')
+    } catch (error) {
+      dialog.error(error.response?.data?.message || `Failed to ${action} resident`, `Unable to ${action} resident`)
+    } finally {
+      setChangingArchive(false)
+      setArchiveTarget(null)
+    }
   }
 
-  const confirmDelete = async () => {
-    try { setDeletingId(deleteTargetId); await residentApi.delete(deleteTargetId); setResidents(prev => prev.filter(r => r.id !== deleteTargetId)); setRecentlyAddedIds(prev => prev.filter(id => String(id) !== String(deleteTargetId))); dialog.toast('Resident deleted.', 'success') }
-    catch (error) { console.error('Error deleting resident:', error); dialog.error(error.response?.data?.message || 'Failed to delete resident', 'Unable to delete resident') }
-    finally { setDeletingId(null); setShowDeleteConfirm(false); setDeleteTargetId(null) }
-  }
-
-  const sortedResidents = useMemo(() => sortResidentsAlphabetically(residents, recentlyAddedIds), [residents, recentlyAddedIds])
+  const listedResidents = viewingArchive ? archivedResidents : residents
+  const sortedResidents = useMemo(() => sortResidentsAlphabetically(listedResidents, recentlyAddedIds), [listedResidents, recentlyAddedIds])
   const filteredResidents = useMemo(() => {
     const query = searchTerm.toLowerCase()
     return sortedResidents.filter(resident => {
@@ -334,7 +373,7 @@ const Residents = () => {
     return counts
   }, { critical: 0, high: 0, moderate: 0, low: 0 }), [residents])
 
-  useEffect(() => { setPage(1) }, [searchTerm, filterPurok, filterRisk, filterFocusGroup])
+  useEffect(() => { setPage(1) }, [searchTerm, filterPurok, filterRisk, filterFocusGroup, viewingArchive])
 
   const totalPages = Math.ceil(filteredResidents.length / perPage)
   const safePage = Math.min(page, Math.max(1, totalPages))
@@ -346,21 +385,24 @@ const Residents = () => {
     <div className='space-y-4 sm:space-y-6 animate-fade-in'>
       <div className='flex flex-wrap items-center justify-between gap-3'>
         <div className='pl-1 flex flex-col sm:flex-row sm:items-center sm:gap-2'>
-          <h1 className='text-2xl font-bold text-white'>Residents</h1>
-          <p className='text-sm text-white/75'>{filteredResidents.length} of {residents.length} residents{hasActiveFilters && ' (filtered)'}</p>
+          <h1 className='text-2xl font-bold text-white'>{viewingArchive ? 'Archived Residents' : 'Residents'}</h1>
+          {!listError && <p className='text-sm text-white/75'>{filteredResidents.length} of {listedResidents.length} residents{hasActiveFilters && ' (filtered)'}</p>}
         </div>
-        <GlassButton size='lg' className='ml-auto' icon={Plus} title='Add Resident' onClick={openAddModal}>
-          <span className='hidden sm:inline'>Add Resident</span>
-        </GlassButton>
+        <div className='ml-auto flex flex-wrap gap-2'>
+          {isAdminLike && <GlassButton variant='secondary' icon={viewingArchive ? UsersIcon : Archive} onClick={() => setShowArchive(!viewingArchive)}>{viewingArchive ? 'Active Residents' : 'Archived Residents'}</GlassButton>}
+          {!viewingArchive && <GlassButton size='lg' icon={Plus} title='Add Resident' onClick={openAddModal}>
+            <span className='hidden sm:inline'>Add Resident</span>
+          </GlassButton>}
+        </div>
       </div>
 
       {/* Risk summary cards: desktop only — mobile/tablet layout stays as-is */}
-      <div className='hidden xl:grid xl:grid-cols-4 gap-3'>
+      {!viewingArchive && !listError && <div className='hidden xl:grid xl:grid-cols-4 gap-3'>
         <StatCard label='Critical Risk' value={riskCounts.critical} icon={AlertTriangle} color='red' />
         <StatCard label='High Risk' value={riskCounts.high} icon={AlertTriangle} color='orange' />
         <StatCard label='Moderate Risk' value={riskCounts.moderate} icon={UsersIcon} color='yellow' />
         <StatCard label='Low Risk' value={riskCounts.low} icon={UsersIcon} color='green' />
-      </div>
+      </div>}
 
       <div className='space-y-3'>
         <GlassInput icon={Search} placeholder='Search residents by name or purok...' value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
@@ -463,9 +505,16 @@ const Residents = () => {
         </div>
       </div>
 
-      <div className='grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start'>
+      <div className={`grid grid-cols-1 gap-4 ${viewingArchive ? '' : 'xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start'}`}>
         <div className='min-w-0 space-y-4'>
-          {filteredResidents.length > 0 ? (
+          {viewingArchive && archiveLoading ? <p role='status' className='text-white/75'>Loading archived residents…</p>
+            : listError ? (
+              <GlassCard hover={false} className='space-y-3'>
+                <p role='alert' className='text-white/75'>{listError}</p>
+                <GlassButton variant='secondary' onClick={() => viewingArchive ? fetchArchive() : fetchResidents()}>Retry</GlassButton>
+              </GlassCard>
+            )
+            : filteredResidents.length > 0 ? (
             <>
               <div className='grid grid-cols-1 gap-3'>
                 {paginatedResidents.map(resident => (
@@ -478,6 +527,7 @@ const Residents = () => {
                             {resident.dateOfBirth ? calculateAge(resident.dateOfBirth).display : (resident.age != null ? resident.age + 'y' : 'N/A')}
                             <span className='text-white/50 mx-1.5'>•</span>{resident.gender || 'N/A'}
                             <span className='hidden sm:inline'><span className='text-white/50 mx-1.5'>•</span>{resident.purok || 'No Purok'}</span>
+                            {viewingArchive && <span className='inline-block text-xs text-white/65'><span className='text-white/50 mx-1.5' aria-hidden='true'>•</span>Archived {formatDate(resident.archivedAt)}</span>}
                           </p>
                         </div>
                       </div>
@@ -497,8 +547,8 @@ const Residents = () => {
                         <span className={`badge ${getRiskColor(resident.riskLevel)}`}>{resident.riskLevel}</span>
                         </div>
                         <div className='ml-auto flex items-center gap-1 sm:ml-0' onClick={e => e.stopPropagation()}>
-                          <button onClick={() => openEditModal(resident)} className='p-1.5 rounded-lg hover:bg-white/10 text-white/75 hover:text-blue-400' title='Edit'><Pencil className='w-4 h-4' /></button>
-                          <button onClick={e => handleDelete(resident.id, e)} className='p-1.5 rounded-lg hover:bg-white/10 text-white/75 hover:text-red-400' title='Delete'><Trash2 className='w-4 h-4' /></button>
+                          {!viewingArchive && <button onClick={() => openEditModal(resident)} className='p-1.5 rounded-lg hover:bg-white/10 text-white/75 hover:text-blue-400' title='Edit'><Pencil className='w-4 h-4' /></button>}
+                          {isAdminLike && <button onClick={() => setArchiveTarget(resident)} className='p-1.5 rounded-lg hover:bg-white/10 text-white/75 hover:text-blue-400' title={viewingArchive ? 'Restore Resident' : 'Archive Resident'} aria-label={`${viewingArchive ? 'Restore' : 'Archive'} ${resident.name}`}>{viewingArchive ? <ArchiveRestore className='w-4 h-4' /> : <Archive className='w-4 h-4' />}</button>}
                         </div>
                       </div>
                     </div>
@@ -510,16 +560,16 @@ const Residents = () => {
           ) : (
             <GlassCard hover={false} className='text-center py-12'>
               <UsersIcon className='w-16 h-16 text-white/50 mx-auto mb-4' />
-              <p className='text-white/65 text-sm mb-2'>No residents found</p>
+              <p className='text-white/65 text-sm mb-2'>{viewingArchive ? 'No archived residents found' : 'No residents found'}</p>
             </GlassCard>
           )}
         </div>
 
-        <PriorityResidentsSidebar
+        {!viewingArchive && !listError && <PriorityResidentsSidebar
           residents={residents}
           missedConsultations={missedConsultations}
           onOpenResident={openDetailModal}
-        />
+        />}
       </div>
 
       {/* Add Resident Modal */}
@@ -638,7 +688,17 @@ const Residents = () => {
         </form>
       </Modal>
 
-      <ConfirmModal isOpen={showDeleteConfirm} onClose={() => setShowDeleteConfirm(false)} onConfirm={confirmDelete} title="Delete Resident" message="Are you sure you want to delete this resident? This action cannot be undone." loading={deletingId !== null} />
+      <ConfirmModal
+        isOpen={archiveTarget !== null}
+        onClose={() => setArchiveTarget(null)}
+        onConfirm={confirmArchiveChange}
+        title={archiveTarget?.archivedAt ? 'Restore Resident' : 'Archive Resident'}
+        message={archiveTarget?.archivedAt
+          ? `Return ${archiveTarget.name} to the active resident list?`
+          : `Archive ${archiveTarget?.name}? Their profile and medical history will be preserved and can be restored from Archived Residents.`}
+        confirmText={archiveTarget?.archivedAt ? 'Restore' : 'Archive'}
+        loading={changingArchive}
+      />
 
       {/* Resident Details Modal - stacked cards, not tabs */}
       <Modal
@@ -654,7 +714,7 @@ const Residents = () => {
             residentId={selectedResidentId}
             embedded
             onClose={closeDetailModal}
-            onDeleted={handleDetailDeleted}
+            onArchived={removeFromActiveList}
           />
         )}
       </Modal>

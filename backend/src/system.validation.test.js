@@ -182,7 +182,7 @@ test('authentication: missing, malformed, expired and wrong-secret tokens are re
 
 test('authorization: worker tokens cannot reach admin-only routes', async () => {
   expectStatus(await request('GET', '/api/auth/users', { token: workerToken }), 403)
-  expectStatus(await request('DELETE', '/api/residents/resident-1', { token: workerToken }), 403)
+  expectStatus(await request('PATCH', '/api/residents/resident-1/archive', { token: workerToken }), 403)
   expectStatus(await request('POST', '/api/puroks', { token: workerToken, body: { name: 'P' } }), 403)
   expectStatus(await request('POST', '/api/medicines', { token: workerToken, body: {} }), 403)
 })
@@ -367,7 +367,7 @@ test('residents: create succeeds with a complete payload', async () => {
 
 test('residents: unknown resources return 404 and invalid updates return 400', async () => {
   expectStatus(await request('GET', '/api/residents/does-not-exist', { token: adminToken }), 404)
-  expectStatus(await request('DELETE', '/api/residents/does-not-exist', { token: adminToken }), 404)
+  expectStatus(await request('PATCH', '/api/residents/does-not-exist/archive', { token: adminToken }), 404)
   expectStatus(
     await request('PUT', '/api/residents/does-not-exist', { token: adminToken, body: { name: 'Updated Name' } }),
     404
@@ -1134,6 +1134,71 @@ test('dashboard: AI reporting periods look back 1, 3, or 12 months from today in
   assert.deepEqual(noContact.body.data.recommendations, [])
   assert.deepEqual(noContact.body.data.healthProgramRecommendation.programs, [])
   expectStatus(await request('GET', '/api/dashboard/ai-recommendation?period=weekly', { token: adminToken }), 400)
+})
+
+test('medical conditions: standardizes profile and consultation writes without changing clinical notes', async () => {
+  const catalog = await request('GET', '/api/residents/condition-catalog', { token: workerToken })
+  expectStatus(catalog, 200)
+  assert.ok(catalog.body.data.includes('Hypertension'))
+  assert.ok(!catalog.body.data.includes('HTN'))
+
+  const created = await request('POST', '/api/residents', {
+    token: adminToken,
+    body: {
+      name: 'Test Resident', dateOfBirth: '1991-05-05', gender: 'Female', purokId: 'purok-1',
+      chronicConditions: [' high blood pressure '],
+      medicalHistory: [{ chronicConditions: ['htn'], date: '2025-01-01' }]
+    }
+  })
+  expectStatus(created, 201)
+  const { id, chronicConditions, medicalHistory } = created.body.data
+  assert.deepEqual(chronicConditions, ['Hypertension'])
+  assert.deepEqual(medicalHistory[0].chronicConditions, ['Hypertension'])
+  const storedConditions = () => fake.tables.get('resident_chronic_conditions')
+    .filter(row => row.resident_id === id).map(row => row.condition_name)
+  assert.deepEqual(storedConditions(), ['Hypertension'])
+
+  const updated = await request('PUT', `/api/residents/${id}`, {
+    token: adminToken,
+    body: { chronicConditions: [{ name: 'HTN', severity: 'Severe' }, 'Diabetes'] }
+  })
+  expectStatus(updated, 200)
+  assert.deepEqual(storedConditions(), ['{"name":"Hypertension","severity":"Severe"}', 'Diabetes'])
+
+  const consultation = await request('POST', `/api/residents/${id}/medical-history`, {
+    token: workerToken,
+    body: {
+      type: 'Checkup', date: '2025-02-01', location: 'Barangay', facility: 'Health Center',
+      diagnosis: 'Assessment for high blood pressure',
+      chronicConditions: [{ name: ' HIGH-BLOOD PRESSURE ', severity: 'Moderate' }, 'type-2 diabetes mellitus']
+    }
+  })
+  expectStatus(consultation, 201)
+  const saved = fake.tables.get('medical_histories').find(row => row.history_id === consultation.body.data.id)
+  assert.deepEqual(saved.chronic_conditions, [{ name: 'Hypertension', severity: 'Moderate' }, 'Type 2 Diabetes'])
+  assert.equal(saved.diagnosis, 'Assessment for high blood pressure')
+})
+
+test('dashboard: legacy condition aliases count once per resident, including in worker analytics', async () => {
+  fake.tables.get('residents').push({ resident_id: 'resident-2', purok_id: 'purok-1', risk_score: 0 })
+  const rows = [
+    { condition_id: 1, resident_id: 'resident-1', condition_name: ' hypertension ' },
+    { condition_id: 2, resident_id: 'resident-1', condition_name: '{"name":"High Blood Pressure","severity":"Severe"}' },
+    { condition_id: 3, resident_id: 'resident-2', condition_name: 'HTN' }
+  ].map(row => ({ ...row, residents: { purok_id: 'purok-1', puroks: { name: 'Purok 1' } } }))
+  fake.tables.set('resident_chronic_conditions', rows)
+
+  const expected = [{ name: 'Hypertension', count: 2 }]
+  for (const token of [adminToken, workerToken]) {
+    const response = await request('GET', '/api/dashboard/common-diseases', { token })
+    expectStatus(response, 200)
+    assert.deepEqual(response.body.data.overall, expected)
+    assert.deepEqual(response.body.data.byPurok, { 'Purok 1': { Hypertension: 2 } })
+  }
+  const report = await request('GET', '/api/dashboard/ai-recommendation', { token: adminToken })
+  expectStatus(report, 200)
+  assert.deepEqual(recommendationData.topDiseases, expected)
+  assert.equal(rows[0].condition_name, ' hypertension ')
 })
 
 test('dashboard: analytics include the latest rows beyond the first database page', async () => {

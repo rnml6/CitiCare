@@ -145,6 +145,7 @@ export const scopeForWorker = async (req, res, next) => {
     const residents = purokId || focusGroup ? await fetchAllRows(() => {
       const query = supabase.from('residents')
         .select('resident_id, purok_id, focus_groups, age, date_of_birth')
+        .is('archived_at', null)
         .order('resident_id');
       // A focus assignment still includes its barangay-wide group in the worker portal.
       return purokId && !focusGroup ? query.eq('purok_id', purokId) : query;

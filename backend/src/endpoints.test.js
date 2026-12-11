@@ -191,7 +191,18 @@ const endpoints = [
   // ------------------------------------------------------------- residents
   { method: 'GET', path: '/api/residents', auth: 'admin', valid: { status: 200 } },
   { method: 'GET', path: '/api/residents/mine', auth: 'worker', actor: 'worker', valid: { status: 200 } },
+  { method: 'GET', path: '/api/residents/condition-catalog', auth: 'worker', actor: 'worker', valid: { status: 200 } },
   { method: 'GET', path: '/api/residents/resident-1', auth: 'admin', valid: { status: 200 } },
+  {
+    method: 'POST', path: '/api/residents/import/validate', auth: 'worker', actor: 'worker',
+    invalid: { body: {}, fields: ['rows'] },
+    valid: { body: { rows: [{ name: 'Imported Resident', dateOfBirth: '2010-01-01', gender: 'Female' }] }, status: 200 }
+  },
+  {
+    method: 'POST', path: '/api/residents/import', auth: 'worker', actor: 'worker',
+    invalid: { body: {}, fields: ['rows'] },
+    valid: { body: { rows: [{ name: 'Imported Resident', dateOfBirth: '2010-01-01', gender: 'Female' }] }, status: 201 }
+  },
   {
     method: 'POST',
     path: '/api/residents',
@@ -215,13 +226,15 @@ const endpoints = [
     invalid: { body: { contactNumber: 'not-a-phone' }, fields: ['contactNumber'] },
     valid: { body: { name: 'Maria Updated', contactNumber: '09171234567' }, status: 200 }
   },
+  { method: 'GET', path: '/api/residents/archived', auth: 'admin', adminOnly: true, valid: { status: 200 } },
   {
-    method: 'DELETE',
-    path: '/api/residents/resident-1',
+    method: 'PATCH',
+    path: '/api/residents/resident-1/archive',
     auth: 'admin',
     adminOnly: true,
     valid: { status: 200 }
   },
+  { method: 'PATCH', path: '/api/residents/resident-1/restore', auth: 'admin', adminOnly: true, valid: { status: 404 } },
   {
     method: 'POST',
     path: '/api/residents/resident-1/medical-history',
@@ -410,7 +423,7 @@ const endpoints = [
   }
 ]
 
-assert.equal(endpoints.length, 64, 'expected the full 64-route API matrix')
+assert.equal(endpoints.length, 69, 'expected the full 69-route API matrix')
 
 const normalizePath = (path) => path.replace(/\/+$/, '') || '/'
 
@@ -779,6 +792,108 @@ test('worker schedule list: schedules past the 1000-row cap are returned', async
     response.body.data.some((schedule) => schedule.id === 'bulk-worker-schedule-1004'),
     'the last page of worker schedules must be included'
   )
+})
+
+test('Excel import preflight normalizes identities without inserting residents', async () => {
+  const rows = fake.tables.get('residents');
+  const before = rows.length;
+  const resident = { rowNumber: 4, name: 'Excel Resident', dateOfBirth: '2010-02-03', gender: 'female' };
+  const validate = row => request('POST', '/api/residents/import/validate', { token: workerToken, body: { rows: [row], validateOnly: false } });
+  const first = await validate(resident);
+  const second = await validate({ ...resident, rowNumber: 700, name: 'EXCEL   RESIDENT', gender: 'Female' });
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  assert.equal(second.body.data.identities[0].row, 700);
+  assert.equal(first.body.data.identities[0].key, second.body.data.identities[0].key);
+  assert.equal(rows.length, before);
+});
+
+test('Excel import validates and saves 751 residents across HTTP requests, then lists them', async () => {
+  const { importResidentBatches } = await import('../../citicare-frontend/src/utils/importResidentBatches.js')
+  const { parseResidentSheet } = await import('../../citicare-frontend/src/utils/residentImport.js')
+  const sheet = [['Registry Five'], ['Name of Resident', 'Birthday', 'Sex'],
+    ...Array.from({ length: 751 }, (_, index) => [`Excel Batch Resident ${index}`, '2010-01-01', 'F'])]
+  const rows = parseResidentSheet(sheet)
+  const residents = fake.tables.get('residents')
+  const before = residents.length
+  const send = async (batch, { validateOnly = false } = {}) => {
+    const path = validateOnly ? '/api/residents/import/validate' : '/api/residents/import'
+    const { status, body } = await request('POST', path, { token: workerToken, body: { rows: batch } })
+    if (validateOnly) assert.equal(residents.length, before)
+    if (status >= 400) throw Object.assign(new Error(body.message), { response: { status, data: body } })
+    return { data: body }
+  }
+  const invalid = rows.map((row, index) => index === 750 ? { ...row, dateOfBirth: '2010-02-30' } : row)
+  const result = await importResidentBatches(invalid, send, () => {})
+  assert.equal(result.rowErrors[0].row, 753)
+  assert.equal(residents.length, before)
+  assert.deepEqual(await importResidentBatches(rows, send, () => {}), { importedCount: 751 })
+  const listed = await request('GET', '/api/residents/mine', { token: workerToken })
+  assert.equal(listed.status, 200)
+  const imported = listed.body.data.purokResidents.filter(row => row.name.startsWith('Excel Batch Resident '))
+  assert.equal(imported.length, 751)
+  assert.equal(new Set(imported.map(row => row.id)).size, 751)
+})
+
+test('Excel import rejects the whole batch if any row is invalid or outside the worker assignment', async () => {
+  const path = '/api/residents/import'
+  const rows = fake.tables.get('residents')
+  const before = rows.length
+  fake.tables.get('puroks').push({ purok_id: 'purok-2', name: 'Another Purok' })
+  const valid = { rowNumber: 2, name: 'Excel Resident', dateOfBirth: '2010-02-03', gender: 'female', contactNumber: '09123456789' }
+  const invalid = await request('POST', path, { token: workerToken, body: { rows: [valid, { ...valid, rowNumber: 7, dateOfBirth: '2010-02-30', purok: 'Another Purok' }] } })
+  assert.equal(invalid.status, 400)
+  assert.equal(invalid.body.rowErrors[0].row, 7)
+  assert.ok(invalid.body.rowErrors[0].errors.dateOfBirth)
+  assert.ok(invalid.body.rowErrors[0].errors.purok)
+  assert.equal(rows.length, before)
+
+  const imported = await request('POST', path, { token: workerToken, body: { rows: [valid, { ...valid, rowNumber: 3, name: 'Second Resident' }] } })
+  assert.equal(imported.status, 201)
+  assert.equal(imported.body.data.importedCount, 2)
+  const saved = rows.slice(before)
+  assert.deepEqual(saved.map(row => row.purok_id), ['purok-1', 'purok-1'])
+  assert.equal(saved[0].contact_number, '09123456789')
+  assert.equal(saved[0].gender, 'Female')
+  const listed = await request('GET', '/api/residents/mine', { token: workerToken })
+  assert.ok(listed.body.data.purokResidents.some(row => row.name === valid.name))
+})
+
+test('resident archive preserves medical history and supports restoration', async () => {
+  const path = '/api/residents/resident-1'
+  const admin = { token: adminToken }
+  const worker = { token: workerToken }
+  const history = { type: 'Checkup', date: '2026-01-01', diagnosis: 'Follow-up visit' }
+  const created = await request('POST', `${path}/medical-history`, { ...admin, body: history })
+  assert.equal(created.status, 201)
+
+  assert.equal((await request('PATCH', `${path}/archive`, admin)).status, 200)
+  assert.ok(fake.tables.get('residents').find(row => row.resident_id === 'resident-1')?.archived_at)
+  const active = await request('GET', '/api/residents', admin)
+  assert.equal(active.status, 200)
+  assert.deepEqual(active.body.data, [])
+  const archived = await request('GET', '/api/residents/archived', admin)
+  assert.equal(archived.status, 200)
+  assert.deepEqual(archived.body.data.map(row => row.id), ['resident-1'])
+  const myResidents = await request('GET', '/api/residents/mine', worker)
+  assert.equal(myResidents.status, 200)
+  assert.deepEqual(myResidents.body.data.purokResidents, [])
+  assert.equal((await request('GET', path, worker)).status, 404)
+  assert.equal((await request('PATCH', `${path}/restore`, worker)).status, 403)
+  assert.equal((await request('PUT', path, { ...admin, body: { name: 'New Name' } })).status, 409)
+  assert.equal((await request('POST', `${path}/medical-history`, { ...admin, body: history })).status, 409)
+  assert.equal((await request('DELETE', path, admin)).status, 404)
+
+  const detail = await request('GET', path, admin)
+  assert.equal(detail.status, 200)
+  assert.equal(detail.body.data.archivedAt, archived.body.data[0].archivedAt)
+  assert.equal(detail.body.data.medicalHistory[0].id, created.body.data.id)
+  assert.equal((await request('PATCH', `${path}/restore`, admin)).status, 200)
+  const restored = await request('GET', '/api/residents', admin)
+  assert.equal(restored.body.data[0].id, 'resident-1')
+  assert.equal(restored.body.data[0].archivedAt, null)
+  assert.deepEqual((await request('GET', '/api/residents/archived', admin)).body.data, [])
+  assert.equal((await request('GET', path, admin)).body.data.medicalHistory[0].id, created.body.data.id)
 })
 
 test('resident list: residents past the 1000-row cap are returned', async () => {

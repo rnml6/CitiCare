@@ -165,9 +165,9 @@ const criticalUpdate = {
   ],
 };
 
-const deleteResident = async (id) => {
+const archiveTestResident = async (id) => {
   if (!id) return;
-  try { await request('DELETE', `/residents/${id}`); } catch { /* best effort */ }
+  try { await request('PATCH', `/residents/${id}/archive`); } catch { /* best effort */ }
   const i = createdResidentIds.indexOf(id);
   if (i >= 0) createdResidentIds.splice(i, 1);
 };
@@ -202,7 +202,7 @@ const main = async () => {
     const list = await request('GET', '/residents?search=PERF%20TEST', { cacheBust: true });
     for (const r of (list.json?.data || [])) {
       if (String(r.name || '').startsWith(TEST_TAG)) {
-        try { await request('DELETE', `/residents/${r.id}`); } catch { /* ignore */ }
+        await archiveTestResident(r.id);
       }
     }
   }
@@ -442,7 +442,7 @@ const main = async () => {
       },
     );
   } finally {
-    for (const id of [...createdResidentIds]) await deleteResident(id);
+    for (const id of [...createdResidentIds]) await archiveTestResident(id);
   }
 
   // ---- output ---------------------------------------------------------------
@@ -533,6 +533,6 @@ const main = async () => {
 
 main().catch(async (error) => {
   console.error('Performance suite failed:', error);
-  for (const id of [...createdResidentIds]) await deleteResident(id);
+  for (const id of [...createdResidentIds]) await archiveTestResident(id);
   process.exitCode = 1;
 });

@@ -3,7 +3,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { useParams, useNavigate, useLocation } from 'react-router-dom'
 import {
   Edit,
-  Trash2,
+  Archive,
   Plus,
   X,
   Check,
@@ -20,6 +20,7 @@ import { scheduleApi } from '../api/scheduleApi'
 import GlassButton from '../components/GlassButton'
 import Modal from '../components/Modal'
 import GlassInput from '../components/GlassInput'
+import MedicalConditionInput from '../components/MedicalConditionInput'
 import GlassSelect from '../components/GlassSelect'
 import { SkeletonResidentDetail, SkeletonVaccinationModal } from '../components/Skeleton'
 import Pagination from '../components/Pagination'
@@ -71,7 +72,7 @@ const calculateDetailedAge = dateOfBirth => {
   return { years: ageValue, display: formatAgeLong(dateOfBirth) }
 }
 
-const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, completeSchedule = null, onScheduleCompleted = null } = {}) => {
+const ResidentDetail = ({ residentId, onClose, embedded = false, onArchived, completeSchedule = null, onScheduleCompleted = null } = {}) => {
   const { id: paramId } = useParams()
   const id = residentId || paramId
   const navigate = useNavigate()
@@ -79,8 +80,9 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
   const goBack = useSmartBack('/residents')
   // BHW page only: the Purok field stays hidden in every Edit Resident
   // Profile form (admin keeps the editable select).
-  const { isBHWWorker } = useAuth()
+  const { isBHWWorker, isAdminLike } = useAuth()
   const [resident, setResident] = useState(null)
+  const [conditionNames, setConditionNames] = useState([])
   const residentRequest = useRef(0)
   const medicineRequest = useRef(0)
   const encounterProfile = useRef(null)
@@ -326,6 +328,14 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
     useState(false)
   const [administeredByFilter, setAdministeredByFilter] = useState('')
 
+  useEffect(() => {
+    let active = true
+    residentApi.getConditionCatalog().then(({ data }) => {
+      if (active && data?.success && Array.isArray(data.data)) setConditionNames(data.data)
+    }).catch(() => { /* The backend still standardizes names if suggestions are unavailable. */ })
+    return () => { active = false }
+  }, [])
+
   const fetchAllData = useCallback(async (background = false) => {
     const request = ++residentRequest.current
     const medicineLoad = ++medicineRequest.current
@@ -458,21 +468,24 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
     return a
   }
 
-  const handleDelete = () => {
-    openConfirm('Are you sure you want to delete this resident? This action cannot be undone.', async () => {
-      try {
-        await residentApi.delete(id)
-        dialog.toast('Resident deleted.', 'success')
-        if (embedded) {
-          onDeleted?.(id)
-          onClose?.()
-        } else {
-          goBack()
-        }
-      } catch (e) {
-        dialog.error(e.response?.data?.message || 'Failed to delete resident', 'Unable to delete resident')
+  const handleArchive = async () => {
+    if (!await dialog.confirm({
+      title: 'Archive Resident',
+      message: `Archive ${resident.name}? Their profile and medical history will be preserved and can be restored from Archived Residents.`,
+      confirmText: 'Archive',
+    })) return
+    try {
+      await residentApi.archive(id)
+      dialog.toast('Resident archived.', 'success')
+      if (embedded) {
+        onArchived?.(id)
+        onClose?.()
+      } else {
+        goBack()
       }
-    })
+    } catch (e) {
+      dialog.error(e.response?.data?.message || 'Failed to archive resident', 'Unable to archive resident')
+    }
   }
 
   const calculateEditAge = (dob) => {
@@ -1646,7 +1659,8 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
       )}
       <div className='flex gap-2 items-end'>
         <div className='flex-1'>
-          <GlassInput
+          <MedicalConditionInput
+            conditionNames={conditionNames}
             placeholder='Condition name'
             value={tempCondition.name || ''}
             onChange={e =>
@@ -2793,7 +2807,7 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
   const completeConsumedRef = useRef(false)
   useEffect(() => {
     if (!completeSchedule || completeConsumedRef.current) return
-    if (loading || !resident) return
+    if (loading || !resident || resident.archivedAt) return
     if (String(completeSchedule.residentId) !== String(id)) return
     completeConsumedRef.current = true
     const prefill = buildCompletePrefillOverrides()
@@ -3232,7 +3246,7 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
         <h3 className='text-2xl sm:text-3xl font-bold text-white break-words leading-tight min-w-0'>
           {resident.name}
         </h3>
-        <div className='resident-detail-actions hidden gap-2 shrink-0 self-end sm:flex sm:self-auto'>
+        {!resident.archivedAt && <div className='resident-detail-actions hidden gap-2 shrink-0 self-end sm:flex sm:self-auto'>
           <GlassButton variant='solid-success' icon={Calendar} title='Schedule resident' onClick={() => {
               if (embedded) onClose?.()
               navigateWithReturn(navigate, location, isBHWWorker ? '/my-schedules' : '/schedules', {
@@ -3252,10 +3266,9 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
             }}
           />
           <GlassButton variant='solid-primary' icon={Edit} title='Edit resident' onClick={openEditModal} />
-          <GlassButton variant='solid-danger' icon={Trash2} title='Delete resident' onClick={handleDelete} />
-        </div>
+          {isAdminLike && <GlassButton variant='secondary' icon={Archive} title='Archive resident' aria-label='Archive resident' onClick={handleArchive} />}
+        </div>}
       </div>
-
       {/* Last checkup under name */}
       {resident.lastCheckup && (
         <p className='text-sm sm:text-xs text-white/65 mb-2 pl-1 sm:pl-0'>
@@ -3282,7 +3295,7 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
             </>
           )}
           </div>
-          <div className='resident-detail-actions flex gap-2 shrink-0 sm:hidden'>
+          {!resident.archivedAt && <div className='resident-detail-actions flex gap-2 shrink-0 sm:hidden'>
             <GlassButton variant='solid-success' icon={Calendar} title='Schedule resident' aria-label='Schedule resident' onClick={() => {
               if (embedded) onClose?.()
               navigateWithReturn(navigate, location, isBHWWorker ? '/my-schedules' : '/schedules', {
@@ -3300,8 +3313,8 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
               })
             }} />
             <GlassButton variant='solid-primary' icon={Edit} title='Edit resident' aria-label='Edit resident' onClick={openEditModal} />
-            <GlassButton variant='solid-danger' icon={Trash2} title='Delete resident' aria-label='Delete resident' onClick={handleDelete} />
-          </div>
+            {isAdminLike && <GlassButton variant='secondary' icon={Archive} title='Archive resident' aria-label='Archive resident' onClick={handleArchive} />}
+          </div>}
           </div>
           {resident.focusGroups?.length > 0 && (
             <div className='resident-focus-summary mt-2 sm:mt-0 flex flex-wrap items-center gap-1.5 lg:order-1 lg:mt-0 lg:flex-nowrap lg:shrink-0'>
@@ -3327,6 +3340,7 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
           )}
         </div>
       ) : null}
+      {resident.archivedAt && <p className='text-sm text-amber-200'>Archived {formatDate(resident.archivedAt)}. Restore this profile from Archived Residents to make changes.</p>}
       </div>
 
       <hr className='border-white/10' />
@@ -3390,14 +3404,14 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
       <div>
         <div className='flex flex-wrap items-center justify-between gap-2 mb-1'>
           <label className='block text-sm font-semibold uppercase tracking-wider text-blue-200'>Current Medical Profile</label>
-          <button
+          {!resident.archivedAt && <button
             onClick={() => openMedicalModal(completeSchedule ? buildCompletePrefillOverrides() : undefined)}
             className='px-3 py-1.5 text-xs bg-blue-500/20 hover:bg-blue-500/30 text-blue-200 border border-blue-400/30 rounded-lg transition-colors flex items-center gap-1.5 font-medium'
           >
             <Plus className='w-3.5 h-3.5' />
             <span className='sm:hidden'>Record</span>
             <span className='hidden sm:inline'>Add Record</span>
-          </button>
+          </button>}
         </div>
 
         <div className='pt-1 pb-4'>
@@ -3535,12 +3549,12 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
             <h3 className='text-sm font-semibold text-blue-300 uppercase tracking-wider'>
               Chronic Conditions
             </h3>
-            <button
+            {!resident.archivedAt && <button
               onClick={() => setEditingConditions(!editingConditions)}
               className='text-xs text-blue-400 hover:text-blue-300'
             >
               {editingConditions ? 'Done' : 'Edit'}
-            </button>
+            </button>}
           </div>
           {resident.chronicConditions?.length > 0 ? (
             <>
@@ -3615,14 +3629,12 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
           {editingConditions && (
             <div className='flex gap-2 mt-3'>
               <div className='flex-1 h-[42px]'>
-                <GlassInput
+                <MedicalConditionInput
+                  conditionNames={conditionNames}
                   className='h-[42px]'
                   placeholder='Add new condition...'
                   value={newCondition}
                   onChange={e => setNewCondition(e.target.value)}
-                  onKeyDown={e =>
-                    e.key === 'Enter' && (e.preventDefault(), addCondition())
-                  }
                 />
               </div>
               <div className='w-28 h-[42px]'>
@@ -3656,12 +3668,12 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
             <h3 className='text-sm font-semibold text-blue-300 uppercase tracking-wider'>
               Current Medications
             </h3>
-            <button
+            {!resident.archivedAt && <button
               onClick={() => setEditingMedications(!editingMedications)}
               className='text-xs text-blue-400 hover:text-blue-300'
             >
               {editingMedications ? 'Done' : 'Edit'}
-            </button>
+            </button>}
           </div>
           {resident.currentMedications?.length > 0 ? (
             <>
@@ -3771,12 +3783,12 @@ const ResidentDetail = ({ residentId, onClose, embedded = false, onDeleted, comp
             <h3 className='text-sm font-semibold text-blue-300 uppercase tracking-wider'>
               Allergies
             </h3>
-            <button
+            {!resident.archivedAt && <button
               onClick={() => setEditingAllergies(!editingAllergies)}
               className='text-xs text-blue-400 hover:text-blue-300'
             >
               {editingAllergies ? 'Done' : 'Edit'}
-            </button>
+            </button>}
           </div>
           {resident.allergies?.drugs?.length > 0 ||
           resident.allergies?.food?.length > 0 ||
